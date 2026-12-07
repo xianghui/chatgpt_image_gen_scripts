@@ -9,15 +9,67 @@
     // add more lines here to rotate through them
   ];
   const INTERVAL_MIN = 3;      // minutes between prompts
-  const MAX_RUNS = 50;         // stop after this many sends (Infinity for no limit)
-  const SEND_IMMEDIATELY = true; // send the first prompt right away
+  const MAX_RUNS = 200;         // stop after this many sends (Infinity for no limit)
   // ----------------------------
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const log = (...a) => console.log("%c[auto-prompt]", "color:#10a37f;font-weight:bold", ...a);
 
-  const getComposer = () =>
-    document.querySelector('#prompt-textarea, .ProseMirror[contenteditable="true"][role="textbox"]');
+  // ChatGPT's composer markup changes often (and sometimes keeps a hidden fallback
+  // <textarea> alongside the real editor), so try several selectors and pick the
+  // first one that is actually visible and editable.
+  const COMPOSER_SELECTORS = [
+    '#prompt-textarea[contenteditable="true"]',
+    '.ProseMirror[contenteditable="true"]',
+    'div[contenteditable="true"][role="textbox"]',
+    'textarea#prompt-textarea',
+    'textarea[name="prompt-textarea"]',
+    'form div[contenteditable="true"]',
+    'form textarea',
+  ];
+  const isVisible = (el) => {
+    if (!el || el.disabled || el.readOnly) return false;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && cs.display !== "none" && cs.visibility !== "hidden";
+  };
+  const getComposer = () => {
+    for (const sel of COMPOSER_SELECTORS) {
+      const el = [...document.querySelectorAll(sel)].find(isVisible);
+      if (el) return el;
+    }
+    return null;
+  };
+  async function waitForComposer(timeoutMs = 30000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const el = getComposer();
+      if (el) return el;
+      await sleep(500);
+    }
+    return null;
+  }
+
+  // Put text into the composer, working for both contenteditable editors and <textarea>.
+  function setComposerText(box, text) {
+    box.focus();
+    if (box.tagName === "TEXTAREA") {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(box, text);
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+      return;
+    }
+    // Select everything inside the editor, then insert text the way a user would
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(box);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    if (!document.execCommand("insertText", false, text)) {
+      box.textContent = text;
+      box.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
+    }
+  }
 
   const findButton = (labels) => {
     const scope = getComposer()?.closest("fieldset, form") || document;
@@ -58,24 +110,20 @@
 
   // Returns true only if a new user message actually appears in the chat.
   async function sendPrompt(text) {
-    const box = getComposer();
+    const box = await waitForComposer();
     if (!box) throw new Error("Composer text box not found");
     const before = lastUserMsgId();
 
-    box.focus();
-    // Clear anything already typed, then insert text the way a user would
-    document.execCommand("selectAll", false, null);
-    document.execCommand("insertText", false, text);
+    setComposerText(box, text);
 
     let clicked = false;
     for (let i = 0; i < 20 && !clicked; i++) {
-      const btn = findButton(["send"]);
+      const btn = findButton(["send", "composer-submit", "submit"]);
       if (btn && !btn.disabled) { btn.click(); clicked = true; }
       else await sleep(250);
     }
     if (!clicked) {
-      document.execCommand("selectAll", false, null);
-      document.execCommand("delete", false, null);
+      setComposerText(box, "");
       return false;
     }
     for (let i = 0; i < 30; i++) {
@@ -87,41 +135,53 @@
   }
 
   let runs = 0;
-  let timer = null;
-  let busy = false;
+  let running = true;
+  let wake = null; // resolves the current interval wait early when stopped
+
+  const interruptibleSleep = (ms) =>
+    new Promise((r) => {
+      const t = setTimeout(r, ms);
+      wake = () => { clearTimeout(t); r(); };
+    });
 
   async function tick() {
-    if (busy) return;
-    busy = true;
-    try {
-      if (runs >= MAX_RUNS) return stop();
-      const prompt = PROMPTS[runs % PROMPTS.length];
-      if (isGenerating()) log("Still generating — waiting for it to finish…");
-      if (!(await waitUntilIdle())) { log("Timed out waiting; skipping this round."); return; }
-      if (await sendPrompt(prompt)) {
-        runs++;
-        log(`Sent #${runs}: "${prompt}" — next in ${INTERVAL_MIN} min (${new Date(Date.now() + INTERVAL_MIN * 60000).toLocaleTimeString()})`);
-        if (runs >= MAX_RUNS) stop();
-      } else {
-        log("Send didn't go through; will try again next interval.");
-      }
-    } catch (e) {
-      log("Error:", e.message);
-    } finally {
-      busy = false;
+    const prompt = PROMPTS[runs % PROMPTS.length];
+    if (isGenerating()) log("Still generating — waiting for it to finish…");
+    if (!(await waitUntilIdle())) { log("Timed out waiting; skipping this round."); return; }
+    if (!running) return;
+    if (await sendPrompt(prompt)) {
+      runs++;
+      log(`Sent #${runs}: "${prompt}"`);
+    } else {
+      log("Send didn't go through; will try again after the interval.");
     }
   }
 
+  // Send first, then wait INTERVAL_MIN, then repeat.
+  async function loop() {
+    while (running && runs < MAX_RUNS) {
+      try {
+        await tick();
+      } catch (e) {
+        log("Error:", e.message);
+      }
+      if (!running || runs >= MAX_RUNS) break;
+      log(`Next prompt in ${INTERVAL_MIN} min (${new Date(Date.now() + INTERVAL_MIN * 60000).toLocaleTimeString()})`);
+      await interruptibleSleep(INTERVAL_MIN * 60 * 1000);
+    }
+    if (running) stop();
+  }
+
   function stop() {
-    clearInterval(timer);
-    timer = null;
+    if (!running) return;
+    running = false;
+    if (wake) wake();
     log(`Stopped after ${runs} prompt(s).`);
   }
 
   if (window.stopAutoPrompt) window.stopAutoPrompt(); // replace any previous run
   window.stopAutoPrompt = stop;
 
-  timer = setInterval(tick, INTERVAL_MIN * 60 * 1000);
-  log(`Started: every ${INTERVAL_MIN} min, max ${MAX_RUNS} runs. Run stopAutoPrompt() to stop.`);
-  if (SEND_IMMEDIATELY) tick();
+  log(`Started: send now, then every ${INTERVAL_MIN} min, max ${MAX_RUNS} runs. Run stopAutoPrompt() to stop.`);
+  loop();
 })();
